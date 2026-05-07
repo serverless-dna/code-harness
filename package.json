@@ -1,0 +1,24 @@
+{
+  "name": "code-harness",
+  "version": "1.0.0",
+  "description": "A simple coding agent CLI built with AWS Strands SDK — a teaching example",
+  "type": "module",
+  "scripts": {
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "dev": "tsx src/index.ts",
+    "bundle": "esbuild src/index.ts --bundle --platform=node --target=node20 --format=cjs --outfile=dist/bundle.js",
+    "build:sea": "./build-sea.sh"
+  },
+  "dependencies": {
+    "@strands-agents/sdk": "^0.1.0",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@types/node": "^20.0.0",
+    "esbuild": "^0.28.0",
+    "postject": "^1.0.0-alpha.6",
+    "tsx": "^4.0.0",
+    "typescript": "^5.5.0"
+  }
+}

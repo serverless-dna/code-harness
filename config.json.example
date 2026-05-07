@@ -1,0 +1,6 @@
+{
+  "aws_profile": "default",
+  "aws_region": "us-east-1",
+  "model_id": "global.anthropic.claude-sonnet-4-6",
+  "thinking_budget_tokens": 5000
+}

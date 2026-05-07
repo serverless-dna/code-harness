@@ -75,12 +75,18 @@ process.env.AWS_PROFILE = awsProfile;
 //
 // Two hard requirements from Anthropic when thinking is enabled:
 //   1. temperature MUST be 1 (any other value is rejected by the API)
-//   2. budget_tokens must be less than max_tokens (we set max_tokens to
-//      budget + 1000 to leave room for the actual response)
+//   2. budget_tokens must be less than max_tokens
 //
 // Set thinking_budget_tokens to 0 in config.json to disable thinking entirely.
 
 const thinkingEnabled = thinkingBudget > 0;
+
+// Default max_tokens when thinking is enabled.
+// Anthropic requires max_tokens > budget_tokens, so we can't leave it
+// unset the way we can when thinking is off. We default to 16,000 which
+// gives the model plenty of room to write large files or long responses
+// after spending its thinking budget. Override with max_tokens in config.json.
+const DEFAULT_MAX_TOKENS_WITH_THINKING = 16000;
 
 // ─── Model Provider ────────────────────────────────────────────────────────────
 // Configure the Bedrock model. This is the LLM that powers the agent.
@@ -92,8 +98,11 @@ const model = new BedrockModel({
   // When thinking is on: temperature must be exactly 1 (Anthropic requirement).
   // When thinking is off: use a sensible default of 0.3.
   temperature: thinkingEnabled ? 1 : 0.3,
-  // max_tokens must exceed budget_tokens so there's room for the actual response.
-  maxTokens: config.max_tokens ?? (thinkingEnabled ? thinkingBudget + 1000 : undefined),
+  // When thinking is off: leave maxTokens unset so Bedrock uses the model's
+  // own maximum. When thinking is on: we must provide a value greater than
+  // budget_tokens — Anthropic rejects the request otherwise. We default to
+  // 16,000 which leaves plenty of room after the thinking budget.
+  maxTokens: config.max_tokens ?? (thinkingEnabled ? DEFAULT_MAX_TOKENS_WITH_THINKING : undefined),
   // Pass the thinking config through to Bedrock's additionalModelRequestFields.
   // Strands has no dedicated thinking option — this is the correct escape hatch.
   ...(thinkingEnabled && {

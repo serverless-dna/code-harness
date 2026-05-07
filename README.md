@@ -2,13 +2,14 @@
 
 A simple coding agent CLI built with [AWS Strands SDK](https://github.com/strands-agents/sdk-typescript) — designed as a teaching example of how to build a coding harness from scratch.
 
+There is a complete writeup on my Serverless DNA blog [here](https://serverlessdna.com/strands/ai-agents/building-a-coding-agent-with-strands)
 ## What is this?
 
 This is a minimal but functional AI coding assistant that runs in your terminal. You type a request (e.g. "create a Python fibonacci function"), and the agent reads files, writes code, and runs commands to fulfill it.
 
 The agent **streams its output in real-time** and shows its **thinking process** as it works, giving you visibility into how it makes decisions.
 
-The entire implementation is ~285 lines of TypeScript across two files.
+The entire implementation is ~375 lines of TypeScript across two files.
 
 ## Architecture
 
@@ -193,7 +194,7 @@ Then edit `config.json`:
 | `aws_profile` | The AWS CLI profile name to use (`default`, or a named profile like `my-sso-profile`) |
 | `aws_region` | AWS region where Bedrock is available |
 | `model_id` | The Bedrock model identifier |
-| `max_tokens` | *(optional)* Maximum tokens in the model's response. Defaults to `thinking_budget_tokens + 1000`. |
+| `max_tokens` | *(optional)* Maximum tokens in the model's response. Defaults to `16,000` when thinking is enabled. |
 | `thinking_budget_tokens` | *(optional)* How many tokens the model can spend on internal reasoning. Set to `0` to disable thinking. Defaults to `5000`. |
 
 > **Note:** `temperature` is not a config option here — when thinking is enabled the Anthropic API requires `temperature: 1` exactly, so it is set automatically. When thinking is disabled, `0.3` is used. See the walkthrough below for details.
@@ -319,15 +320,23 @@ import { Agent, BedrockModel } from "@strands-agents/sdk";
 const config = loadConfig();
 process.env.AWS_PROFILE = config.aws_profile;
 
-const thinkingEnabled = (config.thinking_budget_tokens ?? 5000) > 0;
+const thinkingBudget = config.thinking_budget_tokens ?? 5000;
+const thinkingEnabled = thinkingBudget > 0;
+
+// When thinking is on, Anthropic requires max_tokens > budget_tokens.
+// We default to 16,000 which gives the model plenty of room to write
+// large files or long responses after spending its thinking budget.
+const DEFAULT_MAX_TOKENS_WITH_THINKING = 16000;
 
 const model = new BedrockModel({
   region: config.aws_region,
   modelId: config.model_id,
   // Anthropic requires temperature: 1 when thinking is enabled.
   temperature: thinkingEnabled ? 1 : 0.3,
-  // max_tokens must be greater than budget_tokens.
-  maxTokens: thinkingEnabled ? thinkingBudget + 1000 : undefined,
+  // When thinking is off: leave maxTokens unset so Bedrock uses the model's
+  // own maximum. When thinking is on: we must provide a value greater than
+  // budget_tokens — Anthropic rejects the request otherwise.
+  maxTokens: config.max_tokens ?? (thinkingEnabled ? DEFAULT_MAX_TOKENS_WITH_THINKING : undefined),
   // Thinking is passed via additionalRequestFields — there is no dedicated
   // thinking option on BedrockModel. This maps to Bedrock's
   // additionalModelRequestFields and is forwarded to the API as-is.
@@ -388,11 +397,10 @@ const agent = new Agent({
   model,                         // Bedrock provider
   systemPrompt: SYSTEM_PROMPT,   // Personality & instructions
   tools: codingTools,            // What it can do
-  printer: false,                // Disable built-in printer for custom output
 });
 ```
 
-We set `printer: false` so we can handle streaming events ourselves and display thinking in gray text. With `printer: true` (the default), Strands would print everything automatically — useful for quick prototypes.
+The agent maintains conversation history automatically across `stream()` calls. We handle streaming output ourselves in the loop below, so we can display thinking in gray text and tool calls in cyan.
 
 ### 4. The Streaming Loop
 

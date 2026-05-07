@@ -141,8 +141,7 @@ You have access to these tools:
 const agent = new Agent({
   model,
   systemPrompt: SYSTEM_PROMPT,
-  tools: codingTools,
-  printer: false, // Disable built-in printer so we can show thinking
+  tools: codingTools
 });
 
 // ─── Interactive Loop ──────────────────────────────────────────────────────────

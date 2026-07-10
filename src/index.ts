@@ -34,10 +34,17 @@ interface Config {
   aws_region: string;
   model_id: string;
   max_tokens?: number;
-  // thinking_budget_tokens: how many tokens the model can spend on internal
-  // reasoning before it writes its response. Set to 0 to disable thinking.
-  // Requires a model that supports extended thinking (Claude Sonnet 4+).
+  // thinking_mode: controls how extended thinking behaves.
+  //   "disabled" — no thinking (budget and effort are ignored)
+  //   "enabled"  — fixed budget thinking (uses thinking_budget_tokens)
+  //   "adaptive" — model auto-selects reasoning budget (requires Sonnet 4.6+)
+  thinking_mode?: string;
+  // thinking_budget_tokens: used when thinking_mode is "enabled".
+  // How many tokens the model can spend on internal reasoning.
   thinking_budget_tokens?: number;
+  // thinking_effort: used when thinking_mode is "adaptive".
+  // Controls how much effort the model puts into reasoning: "low", "medium", or "high".
+  thinking_effort?: string;
 }
 
 function loadConfig(): Config {
@@ -59,34 +66,67 @@ const config = loadConfig();
 const awsProfile = process.env.AWS_PROFILE || config.aws_profile;
 const awsRegion = process.env.AWS_REGION || config.aws_region;
 const modelId = process.env.MODEL_ID || config.model_id;
+const thinkingMode = (process.env.THINKING_MODE || config.thinking_mode) ?? "disabled";
 const thinkingBudget = config.thinking_budget_tokens ?? 5000;
+const thinkingEffort = config.thinking_effort ?? "medium";
 
 // Set AWS_PROFILE so the AWS SDK credential chain picks it up
 process.env.AWS_PROFILE = awsProfile;
 
 // ─── Thinking / Extended Reasoning ────────────────────────────────────────────
-// Claude Sonnet 4+ supports "extended thinking" — the model reasons internally
-// before writing its response. This produces better results on complex tasks.
+// Claude supports three thinking modes:
+//
+//   1. "disabled" — no extended thinking (default). Temperature can be anything.
+//   2. "enabled"  — fixed budget thinking. Model spends up to budget_tokens on
+//                   reasoning. Requires temperature=1 and maxTokens > budget_tokens.
+//   3. "adaptive" — model auto-selects how many tokens to spend on reasoning.
+//                   Requires Sonnet 4.6+ / Opus 4.8+. Uses an "effort" parameter
+//                   (low/medium/high) to guide how much reasoning the model does.
 //
 // How it works in Strands:
-//   There is no dedicated `thinking: true` flag on BedrockModel. Instead, the
+//   There is no dedicated `thinking` flag on BedrockModel. Instead, the
 //   thinking config is passed via `additionalRequestFields`, which Strands maps
 //   directly to Bedrock's `additionalModelRequestFields` on every request.
 //
-// Two hard requirements from Anthropic when thinking is enabled:
+// Hard requirements when thinking mode is "enabled":
 //   1. temperature MUST be 1 (any other value is rejected by the API)
 //   2. budget_tokens must be less than max_tokens
 //
-// Set thinking_budget_tokens to 0 in config.json to disable thinking entirely.
+// For adaptive mode: temperature may remain at default values (model handles it).
+// The API shape for adaptive via Bedrock additionalModelRequestFields is:
+//   additionalRequestFields: {
+//     thinking: { type: "adaptive" },
+//     anthropic_beta: ["effort-2025-11-24"],
+//     output_config: { effort: "high", display: "summarized" }
+//   }
 
-const thinkingEnabled = thinkingBudget > 0;
+const thinkingEnabled = thinkingMode === "enabled" || thinkingMode === "adaptive";
 
-// Default max_tokens when thinking is enabled.
+// Default max_tokens when fixed-budget thinking is enabled.
 // Anthropic requires max_tokens > budget_tokens, so we can't leave it
 // unset the way we can when thinking is off. We default to 16,000 which
 // gives the model plenty of room to write large files or long responses
 // after spending its thinking budget. Override with max_tokens in config.json.
 const DEFAULT_MAX_TOKENS_WITH_THINKING = 16000;
+
+// ─── Build additionalRequestFields for thinking ──────────────────────────────
+function buildThinkingFields(): { [key: string]: string | number | string[] | { [key: string]: string | number } } | undefined {
+  if (thinkingMode === "adaptive") {
+    return {
+      thinking: { type: "adaptive", display: "summarized" },
+      output_config: { effort: thinkingEffort },
+    };
+  }
+  if (thinkingMode === "enabled") {
+    return {
+      thinking: {
+        type: "enabled",
+        budget_tokens: thinkingBudget,
+      },
+    };
+  }
+  return undefined;
+}
 
 // ─── Model Provider ────────────────────────────────────────────────────────────
 // Configure the Bedrock model. This is the LLM that powers the agent.
@@ -95,23 +135,18 @@ const DEFAULT_MAX_TOKENS_WITH_THINKING = 16000;
 const model = new BedrockModel({
   region: awsRegion,
   modelId: modelId,
-  // When thinking is on: temperature must be exactly 1 (Anthropic requirement).
-  // When thinking is off: use a sensible default of 0.3.
+  // When thinking mode is "enabled": temperature must be exactly 1 (Anthropic requirement).
+  // When thinking is off or adaptive: use a sensible default of 0.3.
   temperature: thinkingEnabled ? 1 : 0.3,
   // When thinking is off: leave maxTokens unset so Bedrock uses the model's
-  // own maximum. When thinking is on: we must provide a value greater than
-  // budget_tokens — Anthropic rejects the request otherwise. We default to
-  // 16,000 which leaves plenty of room after the thinking budget.
-  maxTokens: config.max_tokens ?? (thinkingEnabled ? DEFAULT_MAX_TOKENS_WITH_THINKING : undefined),
+  // own maximum. When fixed budget thinking is on: we must provide a value greater
+  // than budget_tokens — Anthropic rejects the request otherwise.
+  // Adaptive mode does not require this constraint.
+  maxTokens: config.max_tokens ?? (thinkingMode === "enabled" ? DEFAULT_MAX_TOKENS_WITH_THINKING : undefined),
   // Pass the thinking config through to Bedrock's additionalModelRequestFields.
   // Strands has no dedicated thinking option — this is the correct escape hatch.
   ...(thinkingEnabled && {
-    additionalRequestFields: {
-      thinking: {
-        type: "enabled",
-        budget_tokens: thinkingBudget,
-      },
-    },
+    additionalRequestFields: buildThinkingFields(),
   }),
 });
 
@@ -141,7 +176,8 @@ You have access to these tools:
 const agent = new Agent({
   model,
   systemPrompt: SYSTEM_PROMPT,
-  tools: codingTools
+  tools: codingTools,
+  printer: false,
 });
 
 // ─── Interactive Loop ──────────────────────────────────────────────────────────
@@ -157,7 +193,13 @@ async function main() {
   console.log(`   Model:    ${modelId}`);
   console.log(`   Region:   ${awsRegion}`);
   console.log(`   Profile:  ${awsProfile}`);
-  console.log(`   Thinking: ${thinkingEnabled ? `enabled (budget: ${thinkingBudget} tokens)` : "disabled"}`);
+  if (thinkingMode === "disabled") {
+    console.log("   Thinking: disabled");
+  } else if (thinkingMode === "enabled") {
+    console.log(`   Thinking: fixed budget (${thinkingBudget} tokens)`);
+  } else {
+    console.log(`   Thinking: adaptive (effort: ${thinkingEffort})`);
+  }
   console.log("   Type your request and press Enter. Type 'exit' to quit.\n");
 
   // Helper to prompt and await a single line of input
@@ -198,17 +240,9 @@ async function main() {
           const { delta } = event;
 
           if (delta.type === "textDelta") {
-            // Real-time text output — print each chunk as it arrives.
-            if (inThinkingBlock) {
-              // Thinking just ended; add a separator before the response.
-              process.stdout.write("\n");
-              inThinkingBlock = false;
-            }
             process.stdout.write(delta.text);
 
           } else if (delta.type === "reasoningContentDelta" && delta.text) {
-            // Real-time thinking output — shown in dim/italic gray.
-            inThinkingBlock = true;
             process.stdout.write(`\x1b[2m\x1b[3m${delta.text}\x1b[0m`);
           }
 
